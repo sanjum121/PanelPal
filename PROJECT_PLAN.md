@@ -404,14 +404,14 @@ All routes: verify the Supabase user, enforce rate limits, validate input with Z
 
 ## 14. Progress checklist (update as you go)
 
-- [ ] Layer 0: setup and deploy
-- [ ] Layer 1: core text loop (accepted)
-- [ ] Layer 2: Voice only practice mode + differentiators (accepted)
-- [ ] Layer 3: Video practice mode and delivery analysis (accepted)
-- [ ] Practice mode selector works end to end (Text / Voice only / Video, with graceful downgrade Video -> Voice -> Text)
-- [ ] Layer 4: nice-to-haves
-- [ ] Layer 5: polish, privacy page, demo account
-- [ ] README + comparison table + demo video
+- [x] Layer 0: setup (build/lint/test pass, `lib/llm.ts` wrapper) · [ ] Vercel deploy (do this yourself)
+- [x] Layer 1: core text loop (implemented; follow TESTING.md on a fresh account to accept)
+- [x] Layer 2: Voice only practice mode + differentiators (implemented)
+- [x] Layer 3: Video practice mode and delivery analysis (implemented; tune at `/dev/video`)
+- [x] Practice mode selector works end to end (Text / Voice only / Video, with graceful downgrade Video -> Voice -> Text)
+- [x] Layer 4: personas, question bank export, shareable summary, local replay (posture analysis intentionally not built)
+- [x] Layer 5: polish, privacy page, demo account script (`npm run seed:demo`)
+- [ ] README placeholders (validation numbers, citation, competitor check) + demo video
 - [ ] Fresh-account test on the live URL
 
 ---

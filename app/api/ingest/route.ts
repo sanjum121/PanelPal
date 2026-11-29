@@ -1,45 +1,65 @@
-import { NextRequest } from 'next/server';
-import { NextResponse } from 'next/server';
-import { ProjectProfileSchema } from '@/lib/schemas';
-import { callLLM } from '@/lib/llm';
-import { ingestPrompt } from '@/lib/prompts';
-import { promises as fs } from 'fs';
-import { join } from 'path';
-import { tmpdir } from 'os';
-import { parse as parsePDF } from 'pdf-parse';
+import { NextResponse } from "next/server"
+import { ApiError, errorResponse, requireUser } from "@/lib/api"
+import { callLLMJson } from "@/lib/llm"
+import { extractPdfText, selectRelevantText } from "@/lib/pdf"
+import { INGEST_SYSTEM, buildIngestUser } from "@/lib/prompts"
+import { consume } from "@/lib/ratelimit"
+import { IngestProfileSchema } from "@/lib/schemas"
 
-export async function POST(request: NextRequest) {
-    const formData = await request.formData();
-    const file = formData.get('file') as File;
-    const text = formData.get('text') as string;
+export const runtime = "nodejs"
+export const maxDuration = 60
 
-    let content = '';
+const MAX_PDF_BYTES = 8 * 1024 * 1024
+const MIN_TEXT_CHARS = 80
 
-    if (file) {
-        const buffer = await file.arrayBuffer();
-        const pdfBuffer = Buffer.from(buffer);
-        const pdfData = await parsePDF(pdfBuffer);
-        content = pdfData.text.substring(0, 8000);
-    } else if (text) {
-        content = text.substring(0, 8000);
-    } else {
-        return NextResponse.json({ error: 'No file or text provided' }, { status: 400 });
+/** POST multipart/form-data {file?: PDF, text?: string} -> ProjectProfile (nothing is stored here). */
+export async function POST(request: Request) {
+  try {
+    const { user } = await requireUser()
+
+    let form: FormData
+    try {
+      form = await request.formData()
+    } catch {
+      throw new ApiError(400, "Send the PDF or text as form data.", "bad_form")
     }
 
-    const prompt = ingestPrompt(content);
-    const llmResponse = await callLLM({
-    jsonSchema: ProjectProfileSchema,
+    const file = form.get("file")
+    const pasted = form.get("text")
+    let content = ""
 
-        system: 'You are a helpful assistant.',
-        messages: [{ role: 'user', content: prompt }],
-        jsonSchema: ProjectProfileSchema,
-        temperature: 0.7,
-    });
+    if (file instanceof File && file.size > 0) {
+      if (file.size > MAX_PDF_BYTES) throw new ApiError(413, "That PDF is larger than 8 MB. Paste a summary instead.", "too_large")
+      const buffer = Buffer.from(await file.arrayBuffer())
+      if (buffer.subarray(0, 5).toString("latin1") !== "%PDF-") throw new ApiError(400, "That doesn't look like a PDF file.", "not_pdf")
+      try {
+        content = await extractPdfText(buffer)
+      } catch (err) {
+        console.error("[ingest] pdf parse failed", err)
+        throw new ApiError(422, "We couldn't read that PDF (it may be scanned or protected). Paste a summary instead.", "pdf_unreadable")
+      }
+      if (content.trim().length < MIN_TEXT_CHARS) {
+        throw new ApiError(422, "No readable text found in that PDF (it may be scanned images). Paste a summary instead.", "pdf_empty")
+      }
+      content = selectRelevantText(content)
+    } else if (typeof pasted === "string" && pasted.trim()) {
+      content = pasted.trim().slice(0, 14000)
+      if (content.length < MIN_TEXT_CHARS) throw new ApiError(400, "Please paste a bit more detail (at least a few sentences).", "too_short")
+    } else {
+      throw new ApiError(400, "Upload a PDF or paste a project summary.", "no_input")
+    }
 
-    const projectProfile = ProjectProfileSchema.safeParse(llmResponse);
-if (!projectProfile.success) {
-    return NextResponse.json({ error: 'Failed to parse ProjectProfileSchema' }, { status: 400 });
-}
+    await consume(user.id, "llm")
+    const profile = await callLLMJson({
+      system: INGEST_SYSTEM,
+      messages: [{ role: "user", content: buildIngestUser(content) }],
+      schema: IngestProfileSchema,
+      temperature: 0.2,
+      maxTokens: 1500,
+    })
 
-    return NextResponse.json(projectProfile, { status: 201 });
+    return NextResponse.json(profile)
+  } catch (e) {
+    return errorResponse(e)
+  }
 }

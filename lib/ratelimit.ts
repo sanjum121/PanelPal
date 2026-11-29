@@ -1,47 +1,68 @@
-import { supabaseServer } from './supabase-server'
+import { ApiError } from "@/lib/api"
+import { limits } from "@/lib/env"
+import { createAdminClient } from "@/lib/supabase/admin"
 
-export async function checkAndIncrementRateLimit(userId: string): Promise<boolean> {
-  const today = new Date().toISOString().split('T')[0]
+type Kind = "sessions" | "llm"
 
-  const { data: usage, error } = await supabaseServer
-    .from('usage')
-    .select('sessions_started, llm_calls')
-    .eq('user_id', userId)
-    .eq('day', today)
-    .single()
+interface UsageRow {
+  sessions_started: number
+  llm_calls: number
+}
 
-  const limit = parseInt(process.env.DAILY_SESSION_LIMIT || '5', 10)
+function today(): string {
+  return new Date().toISOString().slice(0, 10) // UTC day, matches `current_date` in Postgres
+}
 
-  if (error && error.code !== 'PGRST116') {
-    // Error other than not found
-    console.error('Rate limit check error:', error)
-    return true // fail open but log
+async function readUsage(userId: string): Promise<UsageRow> {
+  const admin = createAdminClient()
+  const { data, error } = await admin
+    .from("usage")
+    .select("sessions_started, llm_calls")
+    .eq("user_id", userId)
+    .eq("day", today())
+    .maybeSingle()
+  if (error) {
+    console.error("[ratelimit] read failed", error)
+    throw new ApiError(500, "Could not check your daily limit. Please try again.", "ratelimit")
   }
+  return { sessions_started: data?.sessions_started ?? 0, llm_calls: data?.llm_calls ?? 0 }
+}
 
-  if (!usage) {
-    const { error: insertError } = await supabaseServer
-      .from('usage')
-      .insert({ user_id: userId, day: today, sessions_started: 1, llm_calls: 0 })
+async function writeUsage(userId: string, row: UsageRow) {
+  const admin = createAdminClient()
+  const { error } = await admin
+    .from("usage")
+    .upsert({ user_id: userId, day: today(), ...row }, { onConflict: "user_id,day" })
+  if (error) console.error("[ratelimit] write failed", error)
+}
 
-    if (insertError) {
-      console.error('Rate limit insert error:', insertError)
+/**
+ * Check the per-user daily limit and, if allowed, count this action.
+ * Throws a friendly 429 ApiError when the limit is reached.
+ */
+export async function consume(userId: string, kind: Kind): Promise<void> {
+  const usage = await readUsage(userId)
+
+  if (kind === "sessions") {
+    const limit = limits.dailySessions()
+    if (usage.sessions_started >= limit) {
+      throw new ApiError(
+        429,
+        `You've used all ${limit} practice sessions for today. Great effort! Your limit resets at midnight UTC. You can still review past sessions and your dashboard.`,
+        "limit_sessions"
+      )
     }
-    return true
+    await writeUsage(userId, { ...usage, sessions_started: usage.sessions_started + 1 })
+    return
   }
 
-  if (usage.sessions_started >= limit) {
-    return false
+  const limit = limits.dailyLlmCalls()
+  if (usage.llm_calls >= limit) {
+    throw new ApiError(
+      429,
+      "The AI examiner is resting for today (daily usage limit reached). Please come back tomorrow.",
+      "limit_llm"
+    )
   }
-
-  const { error: updateError } = await supabaseServer
-    .from('usage')
-    .update({ sessions_started: usage.sessions_started + 1 })
-    .eq('user_id', userId)
-    .eq('day', today)
-
-  if (updateError) {
-    console.error('Rate limit update error:', updateError)
-  }
-
-  return true
+  await writeUsage(userId, { ...usage, llm_calls: usage.llm_calls + 1 })
 }

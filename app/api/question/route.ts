@@ -1,113 +1,136 @@
-import { supabaseServer } from '@/lib/supabase-server'
-import { callLLM } from '@/lib/llm'
-import { QuestionResponseSchema } from '@/lib/schemas'
-import { generateQuestionPrompt, getStageFromTurns, countFollowupsForCurrentQuestion } from '@/lib/prompts'
-import { NextResponse } from 'next/server'
+import { NextResponse } from "next/server"
+import { ApiError, dbError, errorResponse, parseBody, requireUser } from "@/lib/api"
+import { limits } from "@/lib/env"
+import { flowTurns, nextAction, type FlowTurn } from "@/lib/flow"
+import { callLLMJson } from "@/lib/llm"
+import { buildQuestionSystem, buildQuestionUser, stagesFor } from "@/lib/prompts"
+import { consume } from "@/lib/ratelimit"
+import { QuestionLLMSchema, QuestionRequestSchema } from "@/lib/schemas"
+import { loadProfile, loadSession, loadTurns } from "@/lib/server-data"
+import type { TurnRow } from "@/lib/types"
 
-const MAX_FOLLOWUPS_PER_QUESTION = 2
+export const runtime = "nodejs"
+export const maxDuration = 60
 
-interface QuestionRequestBody {
-  sessionId: string
+function payload(turn: Pick<TurnRow, "id" | "question" | "stage" | "is_followup" | "retry_of">, number: number, total: number) {
+  return {
+    done: false as const,
+    turnId: turn.id,
+    question: turn.question,
+    stage: turn.stage,
+    isFollowup: turn.is_followup,
+    retryOf: turn.retry_of,
+    number,
+    total,
+  }
 }
 
-export async function POST(req: Request) {
+/**
+ * POST {sessionId, retryTurnId?} -> the next question to ask.
+ * The next step is derived purely from the saved turns, so refreshing the page can never skip,
+ * duplicate, or exceed the cap of MAX_QUESTIONS_PER_SESSION main questions (enforced here, server-side).
+ */
+export async function POST(request: Request) {
   try {
-    const body: QuestionRequestBody = await req.json()
+    const { supabase, user } = await requireUser()
+    const { sessionId, retryTurnId } = await parseBody(request, QuestionRequestSchema)
+    const session = await loadSession(supabase, sessionId, user.id)
+    const turns = await loadTurns(supabase, sessionId)
+    const maxQ = limits.maxQuestions()
+    const total = stagesFor(session.mode, maxQ).length
+    const nextIdx = (turns.at(-1)?.idx ?? 0) + 1
 
-    if (!body.sessionId) {
-      return NextResponse.json({ error: 'sessionId is required' }, { status: 400 })
+    /* ---- "Retry this question": same question again, original attempt is kept ---- */
+    if (retryTurnId) {
+      const original = turns.find((t) => t.id === retryTurnId)
+      if (!original || !original.answer) throw new ApiError(400, "You can only retry a question you've answered.", "bad_retry")
+      const rootId = original.retry_of ?? original.id
+      const { data, error } = await supabase
+        .from("turns")
+        .insert({
+          session_id: sessionId,
+          idx: nextIdx,
+          stage: original.stage,
+          is_followup: original.is_followup,
+          question: original.question,
+          retry_of: rootId,
+        })
+        .select("id, question, stage, is_followup, retry_of")
+        .single()
+      if (error) throw dbError(error)
+      const flow = flowTurns(turns)
+      const root = flow.find((t) => t.id === rootId)
+      const number = flow.filter((t) => !t.is_followup && (root ? t.idx <= root.idx : true)).length
+      return NextResponse.json(payload(data as TurnRow, number, total))
     }
 
-    // Fetch session with its project profile
-    const { data: session, error: sessionError } = await supabaseServer
-      .from('sessions')
-      .select('id, project_id, mode, difficulty, persona, language')
-      .eq('id', body.sessionId)
-      .single()
+    /* ---- normal flow ---- */
+    const action = nextAction(turns as FlowTurn[], session.mode, maxQ)
 
-    if (sessionError || !session) {
-      return NextResponse.json({ error: 'Session not found' }, { status: 404 })
+    if (action.type === "done") return NextResponse.json({ done: true, total: action.total })
+
+    if (action.type === "resume") {
+      const flow = flowTurns(turns)
+      return NextResponse.json(payload(action.turn as TurnRow, flow.filter((t) => !t.is_followup).length, total))
     }
 
-    const { data: project, error: projectError } = await supabaseServer
-      .from('projects')
-      .select('title, profile_json')
-      .eq('id', session.project_id)
-      .single()
+    const profile = await loadProfile(supabase, session.project_id, user.id)
+    const flow = flowTurns(turns)
+    const parent = action.type === "followup" ? action.parent : null
 
-    if (projectError || !project) {
-      return NextResponse.json({ error: 'Project not found' }, { status: 404 })
-    }
-
-    const profile = project.profile_json as any
-
-    // Fetch previous turns to determine the next stage
-    const { data: turns, error: turnsError } = await supabaseServer
-      .from('turns')
-      .select('idx, stage, is_followup')
-      .eq('session_id', body.sessionId)
-      .order('idx', { ascending: true })
-
-    if (turnsError) {
-      return NextResponse.json({ error: 'Failed to fetch turns' }, { status: 500 })
-    }
-
-    const stage = getStageFromTurns(turns || [])
-    const followupCount = countFollowupsForCurrentQuestion(turns || [])
-    const isFollowup = followupCount > 0 && followupCount < MAX_FOLLOWUPS_PER_QUESTION
-
-    // Enforce hard cap on main questions per session
-    const mainQuestionCount = (turns || []).filter(t => !t.is_followup).length
-
-    const previousQuestions = (turns || [])
-      .filter(t => t.stage)
-      .map(t => t.stage)
-
-    // Build prompt
-    const prompt = generateQuestionPrompt({
-      profile,
-      mode: session.mode as 'fyp' | 'viva' | 'hr',
-      difficulty: session.difficulty as 'friendly' | 'standard' | 'strict',
-      persona: session.persona as 'balanced' | 'technical' | 'skeptical' | 'supportive',
-      language: session.language as 'en' | 'ur-en',
-      stage,
-      isFollowup,
-      previousQuestions,
-    })
-
-    // Call LLM with JSON schema validation
-    const llmResponse = await callLLM({
-      system: 'You are an AI examiner. Output strictly valid JSON only.',
-      messages: [{ role: 'user', content: prompt }],
-      jsonSchema: QuestionResponseSchema,
+    await consume(user.id, "llm")
+    const { question } = await callLLMJson({
+      system: buildQuestionSystem(session),
+      messages: [
+        {
+          role: "user",
+          content: buildQuestionUser({
+            profile,
+            mode: session.mode,
+            difficulty: session.difficulty,
+            persona: session.persona,
+            language: session.language,
+            stage: action.stage,
+            previousQuestions: flow.map((t) => t.question),
+            contextText: session.context_text,
+            followup: parent
+              ? { question: parent.question, answer: parent.answer ?? "", reason: parent.scores_json?.followup_reason || "The answer was vague or unsupported." }
+              : undefined,
+          }),
+        },
+      ],
+      schema: QuestionLLMSchema,
       temperature: 0.7,
+      maxTokens: 300,
     })
 
-    const questionResponse = QuestionResponseSchema.parse(llmResponse)
-
-    // Save turn to database
-    const nextIdx = (turns || []).length + 1
-    const { error: insertError } = await supabaseServer
-      .from('turns')
+    const { data, error } = await supabase
+      .from("turns")
       .insert({
-        session_id: body.sessionId,
+        session_id: sessionId,
         idx: nextIdx,
-        stage: questionResponse.stage,
-        is_followup: questionResponse.isFollowup,
-        question: questionResponse.question,
+        stage: action.stage,
+        is_followup: action.type === "followup",
+        question,
       })
+      .select("id, question, stage, is_followup, retry_of")
+      .single()
 
-    if (insertError) {
-      return NextResponse.json({ error: 'Failed to save turn' }, { status: 500 })
+    if (error) {
+      // A concurrent request (double-click / two tabs) already created this turn: return it instead.
+      if (error.code === "23505") {
+        const fresh = await loadTurns(supabase, sessionId)
+        const again = nextAction(fresh as FlowTurn[], session.mode, maxQ)
+        if (again.type === "resume") {
+          return NextResponse.json(payload(again.turn as TurnRow, flowTurns(fresh).filter((t) => !t.is_followup).length, total))
+        }
+      }
+      throw dbError(error)
     }
 
-    return NextResponse.json({
-      question: questionResponse.question,
-      stage: questionResponse.stage,
-      isFollowup: questionResponse.isFollowup,
-    })
-  } catch (error: any) {
-    console.error('Question generation error:', error)
-    return NextResponse.json({ error: error.message || 'Failed to generate question' }, { status: 500 })
+    const mainCount = flow.filter((t) => !t.is_followup).length + (action.type === "main" ? 1 : 0)
+    return NextResponse.json(payload(data as TurnRow, mainCount, total))
+  } catch (e) {
+    return errorResponse(e)
   }
 }

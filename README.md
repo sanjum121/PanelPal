@@ -4,7 +4,7 @@
 
 An AI examiner that asks questions about **your own project**, follows up on vague answers, scores your answers on a clear rubric, and measures how you deliver them (speech pace, filler words, and, optionally, on-camera cues), all with **your video never leaving your device**.
 
-**Live demo:** `<add your Vercel URL>` · **Demo video:** `<add link>` · **Demo account:** see [Demo account](#demo-account)
+**Live demo:** https://panel-pal-yzau.vercel.app/  
 
 ---
 
@@ -12,10 +12,6 @@ An AI examiner that asks questions about **your own project**, follows up on vag
 
 Final-year students in Pakistan (and most places) face a project defense or viva with **no realistic way to rehearse**. Friends are too kind, supervisors are too busy, and generic interview-practice apps do not know your project. Students walk in knowing their work but unable to explain it under questioning.
 
-> **Validation (fill in with real numbers after your interviews, do not invent):**
-> `<N> students interviewed · <X>% had no mock defense before their panel · <Y>% said they would use this tool`
->
-> **Research basis (add a real, citable source):** `<citation for the claim that practising with realistic mock defenses/interviews improves performance or reduces anxiety>`
 
 ## 2. What it does
 
@@ -178,11 +174,3 @@ tests/          unit tests + fixtures
 
 See [`DECISIONS.md`](DECISIONS.md) for how and why things were built this way, and [`PROJECT_PLAN.md`](PROJECT_PLAN.md) for the original plan.
 
-## 11. Before you submit: things only you can fill in
-
-- [ ] Real validation numbers and a real citation (Section 1)
-- [ ] Verify the competitor names/claims in the comparison table
-- [ ] Deploy to Vercel, set env vars, add the URL to Supabase redirect URLs
-- [ ] Run `npm run eval` once with your key and paste the results into your report
-- [ ] Fresh-account run-through on the live URL (TESTING.md) and a recorded backup demo video
-- [ ] If your keys were ever shared (e.g. zipped `.env.local`), **rotate them**

@@ -1,16 +1,19 @@
-import { NextResponse } from 'next/server'
-import { supabaseServer } from '@/lib/supabase-server'
+import { NextResponse } from "next/server"
+import { dbError, errorResponse, requireUser } from "@/lib/api"
 
-export async function DELETE(
-  request: Request,
-) {
-  const { error } = await supabaseServer
-    .from('account-data')
-    .delete()
+export const runtime = "nodejs"
 
-  if (error) {
-    return NextResponse.json({ error: error.message }, { status: 500 })
+/** DELETE all of the SIGNED-IN user's projects, sessions, turns, chats and feedback. */
+export async function DELETE() {
+  try {
+    const { supabase, user } = await requireUser()
+    // Sessions first (turns/chat cascade), then projects, then feedback. Always scoped to this user.
+    for (const table of ["sessions", "projects", "feedback"] as const) {
+      const { error } = await supabase.from(table).delete().eq("user_id", user.id)
+      if (error) throw dbError(error)
+    }
+    return NextResponse.json({ ok: true })
+  } catch (e) {
+    return errorResponse(e)
   }
-
-  return NextResponse.json({ message: 'Account data deleted' }, { status: 200 })
 }

@@ -36,6 +36,10 @@ export function selectRelevantText(text: string, max = 12000): string {
 export async function extractPdfText(buffer: Buffer): Promise<string> {
   // Dynamic import keeps pdf.js out of routes that never touch PDFs.
   const { PDFParse } = await import("pdf-parse")
+  // On Vercel the pdf.js worker file is not copied next to the function, so every PDF fails.
+  // getData() returns the worker embedded as a data: URL, which needs no file on disk.
+  const { getData } = await import("pdf-parse/worker")
+  PDFParse.setWorker(getData())
   const parser = new PDFParse({ data: new Uint8Array(buffer) })
   try {
     const result = await parser.getText()
